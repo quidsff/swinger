@@ -875,14 +875,24 @@ function explainer() {
 
 /* ---------- trade chains ---------- */
 const gotNames = got => got.map(g => g.kind === 'player' ? g.name : g.kind === 'faab' ? '$' + g.amount + ' FAAB' : (g.resolved && g.resolved.pid ? g.name + ' (pick)' : g.season + ' round ' + g.round + ' pick')).join(', ') || 'nothing';
-function trail(a, rid, share, depth) {
-  const f = a.flip; if (!f || depth > 5) return '';
-  const sh = share * f.share;
+const gcd = (x, y) => y ? gcd(y, x % y) : x;
+const fracText = (k, n) => { const g = gcd(k, n), a = k / g, b = n / g; return a === 1 && b === 2 ? 'half' : a + '/' + b; };
+// One trail line for pieces that left together in the same later trade, then the lines for what came back.
+function trailLine(pieces, f, rid, share, depth) {
+  const k = pieces.length, sh = share * k * f.share;
   const own = f.got.reduce((n, g) => n + g.points, 0);
-  const split = f.sentCount > 1 ? ` <span class="via">${depth === 0 ? 'this player' : 'it'} went out with ${plural(f.sentCount - 1, 'other piece')}, so it carries ${f.sentCount === 2 ? 'half' : '1/' + f.sentCount} of the return</span>` : '';
-  const line = `<div class="fl" style="--d:${depth}"><span class="flt">↳ Flipped to ${esc(others(f.trade, rid))} in ${esc(whenText(f.trade))} for ${esc(gotNames(f.got))}.${split} <a href="${tradeHref(f.trade)}">See that trade</a></span><span class="flp">+${fmt(sh * own)}</span></div>`;
-  return line + f.got.map(g => trail(g, rid, sh, depth + 1)).join('');
+  const who = depth === 0 ? 'Flipped' : `${esc(gotNames(pieces))} ${k > 1 ? 'were' : 'was'} flipped`;
+  const split = f.sentCount > k ? ` <span class="via">${k > 1 ? 'They' : 'It'} went out with ${plural(f.sentCount - k, 'other piece')}, so ${k > 1 ? 'they carry' : 'it carries'} ${fracText(k, f.sentCount)} of the return.</span>` : '';
+  return `<div class="fl" style="--d:${depth}"><span class="flt">↳ ${who} to ${esc(others(f.trade, rid))} in ${esc(whenText(f.trade))} for ${esc(gotNames(f.got))}.${split} <a href="${tradeHref(f.trade)}">See that trade</a></span><span class="flp">+${fmt(sh * own)}</span></div>` +
+    trailBelow(f.got, rid, sh, depth + 1);
 }
+function trailBelow(got, rid, share, depth) {
+  if (depth > 5) return '';
+  const groups = new Map();
+  got.filter(g => g.flip).forEach(g => { const id = g.flip.trade.id; if (!groups.has(id)) groups.set(id, []); groups.get(id).push(g); });
+  return [...groups.values()].map(ps => trailLine(ps, ps[0].flip, rid, share, depth)).join('');
+}
+const trail = (a, rid) => a.flip ? trailLine([a], a.flip, rid, 1, 0) : '';
 
 /* ---------- trade detail ---------- */
 const SIDE_COL = ['var(--a)', 'var(--b)', 'var(--c)', 'var(--d)'];
@@ -917,7 +927,7 @@ function renderTrade(id) {
   <section class="band"><div class="wrap">
     <div class="sides s${Math.min(t.sides.length, 4)}">${t.sides.map((s, k) => `<div class="side" style="--sc:${SIDE_COL[k % 4]}">
       <div class="sh">${avatar(s.rosterId)}<div><b>${esc(team(s.rosterId).name)}</b><span>${t.delta < 0.05 ? 'Even' : k === t.leader ? 'Ahead by ' + fmt(t.delta) : 'Behind by ' + fmt(Math.abs(s.delta))}</span></div><span class="tot">${fmt(s.total)}</span></div>
-      <div class="assets">${s.assets.map(a => `<div class="as">${headshot(a.scoredPid, a.pos)}<span class="an">${assetLabel(a)}<span class="ap">${esc(a.pos || '')}${a.scoredPid && look.teamOf(a.scoredPid) && a.pos !== 'DEF' ? ' · ' + esc(look.teamOf(a.scoredPid)) : ''}${a.weeks ? ' · ' + plural(a.weeks, 'week') + ' counted' : a.scoredPid ? ' · no weeks on this roster' : ''}</span></span><span class="apts">${fmt(a.points)}</span></div>${trail(a, s.rosterId, 1, 0)}`).join('')}</div>
+      <div class="assets">${s.assets.map(a => `<div class="as">${headshot(a.scoredPid, a.pos)}<span class="an">${assetLabel(a)}<span class="ap">${esc(a.pos || '')}${a.scoredPid && look.teamOf(a.scoredPid) && a.pos !== 'DEF' ? ' · ' + esc(look.teamOf(a.scoredPid)) : ''}${a.weeks ? ' · ' + plural(a.weeks, 'week') + ' counted' : a.scoredPid ? ' · no weeks on this roster' : ''}</span></span><span class="apts">${fmt(a.points)}</span></div>${trail(a, s.rosterId)}`).join('')}</div>
       ${s.chainPts > 0.05 ? `<p class="chn">${fmt(s.ownTotal)} from the players received, plus ${fmt(s.chainPts)} from what flipped players turned into.</p>` : ''}
     </div>`).join('')}</div>
   </div></section>
