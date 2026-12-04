@@ -373,12 +373,67 @@ function wireOpts() {
 
 function playerSearch(value) {
   return `<form class="psearch" id="psearch" role="search"><label for="pq">Look up a player's trades</label>
-    <div class="row"><input id="pq" placeholder="e.g. Puka Nacua" value="${esc(value || '')}" autocomplete="off" spellcheck="false"><button class="btn">Search</button></div>
+    <div class="row"><span class="acw"><input id="pq" placeholder="e.g. Puka Nacua" value="${esc(value && PLAYERS && PLAYERS[value] ? PLAYERS[value][0] : value || '')}" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pqlist"><ul id="pqlist" class="ac" role="listbox" hidden></ul></span><button class="btn">Search</button></div>
     <p class="hint">Finds every trade of that player in this league, back to its first season, scored through today.</p></form>`;
+}
+// Names to suggest: built once, players this league traded first, then players on an NFL team.
+let NAME_INDEX = null;
+function nameIndex() {
+  if (NAME_INDEX || !PLAYERS) return NAME_INDEX || [];
+  NAME_INDEX = Object.keys(PLAYERS).filter(pid => PLAYERS[pid][0]).map(pid => {
+    const n = norm(PLAYERS[pid][0]);
+    return { pid, n, words: n.split(' ') };
+  });
+  return NAME_INDEX;
+}
+function suggest(q) {
+  const n = norm(q); if (n.length < 2) return [];
+  const words = n.split(' ');
+  const traded = new Set();
+  if (S.data) allTrades().forEach(t => t.sides.forEach(s => s.assets.forEach(a => { if (a.scoredPid) traded.add(a.scoredPid); })));
+  const out = [];
+  nameIndex().forEach(x => {
+    let sc = 0;
+    if (x.n.startsWith(n)) sc = 3;
+    else if (words.every(w => x.words.some(y => y.startsWith(w)))) sc = 2;
+    else if (words.length === 1 && x.n.includes(n)) sc = 1;
+    if (!sc) return;
+    out.push({ pid: x.pid, sc: sc + (traded.has(x.pid) ? 4 : 0) + (look.teamOf(x.pid) ? 1 : 0) });
+  });
+  return out.sort((a, b) => b.sc - a.sc || look.nameOf(a.pid).localeCompare(look.nameOf(b.pid))).slice(0, 8).map(x => x.pid);
 }
 function wireSearch() {
   const f = $('#psearch'); if (!f) return;
-  f.addEventListener('submit', e => { e.preventDefault(); const v = $('#pq').value.trim(); if (v) location.hash = playerHref(v); });
+  const inp = $('#pq'), list = $('#pqlist');
+  let items = [], cur = -1;
+  const close = () => { list.hidden = true; inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); cur = -1; };
+  const mark = () => {
+    list.querySelectorAll('li').forEach((li, i) => li.classList.toggle('on', i === cur));
+    if (cur >= 0) inp.setAttribute('aria-activedescendant', 'pqo' + cur); else inp.removeAttribute('aria-activedescendant');
+  };
+  const go = pid => { close(); inp.value = look.nameOf(pid); location.hash = playerHref(pid); };
+  inp.addEventListener('input', () => {
+    items = suggest(inp.value); cur = -1;
+    if (!items.length) return close();
+    list.innerHTML = items.map((pid, i) => `<li id="pqo${i}" role="option" data-pid="${esc(pid)}">${headshot(pid, look.posOf(pid))}<span><b>${esc(look.nameOf(pid))}</b><span>${esc([look.posOf(pid), look.teamOf(pid) || 'Free agent'].filter(Boolean).join(' · '))}</span></span></li>`).join('');
+    list.hidden = false; inp.setAttribute('aria-expanded', 'true');
+    list.querySelectorAll('li').forEach(li => li.addEventListener('mousedown', e => { e.preventDefault(); go(li.dataset.pid); }));
+  });
+  inp.addEventListener('keydown', e => {
+    if (list.hidden) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); cur = (cur + 1) % items.length; mark(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); cur = (cur - 1 + items.length) % items.length; mark(); }
+    else if (e.key === 'Escape') close();
+    else if (e.key === 'Enter' && cur >= 0) { e.preventDefault(); go(items[cur]); }
+  });
+  inp.addEventListener('blur', () => setTimeout(close, 100));
+  f.addEventListener('submit', e => {
+    e.preventDefault();
+    const v = inp.value.trim(); if (!v) return;
+    // Pressing Search with one clear suggestion goes straight to that player.
+    const top = suggest(v);
+    location.hash = playerHref(top.length && norm(look.nameOf(top[0])) === norm(v) ? top[0] : v);
+  });
 }
 
 function sideNames(t) { return t.sides.map(s => esc(team(s.rosterId).name)).join(' <span class="vs">and</span> '); }

@@ -163,6 +163,12 @@ table.all{width:100%;border-collapse:collapse;background:var(--panel);border-rad
 .phead{display:flex;gap:10px;align-items:center;color:var(--mut);margin:-4px 0 10px}
 .plist{display:flex;flex-direction:column;gap:18px}.pt .ptl{margin:0 0 8px;max-width:80ch}
 .note{color:var(--mut);font-size:14px}
+.acw{position:relative;flex:1 1 200px;display:flex}.acw input{flex:1;min-width:0}
+.ac{position:absolute;z-index:20;top:calc(100% + 4px);left:0;right:0;margin:0;padding:4px;list-style:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);max-height:360px;overflow:auto}
+.ac li{display:flex;gap:10px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer}
+.ac li.on,.ac li:hover{background:var(--alt)}
+.ac li>span{display:flex;flex-direction:column}.ac li>span span{color:var(--mut);font-size:13px}
+.ac .hs{width:32px;height:32px}
 @media(max-width:860px){.skyin,.heroin,.two{grid-template-columns:minmax(0,1fr)}.sides.s3{grid-template-columns:minmax(0,1fr)}
  .skyhead{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:4px 16px;align-items:start}.skyhead h2,.skyhead p{grid-column:1}.skyhead .bart{grid-column:2;grid-row:1/span 2}
  .herofig{max-width:320px}}
