@@ -149,10 +149,14 @@ table.all{width:100%;border-collapse:collapse;background:var(--panel);border-rad
 .hl>span{display:flex;flex-direction:column}.hl span span{color:var(--mut);font-size:14px}
 .hlt{font:800 15px/1.2 "Barlow Condensed",sans-serif;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
 .hl b{font-size:18px}
+.fl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:4px 0 8px calc(50px + var(--d,0) * 18px);font-size:14px;color:var(--mut)}
+.fl a{color:inherit;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.flp{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink)}
+.chn{margin:8px 0 0;font-size:13px;color:var(--mut)}
 @media(max-width:860px){.skyin,.heroin,.two{grid-template-columns:minmax(0,1fr)}.sides.s3{grid-template-columns:minmax(0,1fr)}
  .skyhead{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:4px 16px;align-items:start}.skyhead h2,.skyhead p{grid-column:1}.skyhead .bart{grid-column:2;grid-row:1/span 2}
  .herofig{max-width:320px}}
-@media(max-width:600px){.sr{grid-template-columns:24px minmax(0,1fr) auto}.sr .sb{grid-column:2/4;grid-row:2}
+@media(max-width:600px){.fl{padding-left:calc(8px + var(--d,0) * 12px)}.sr{grid-template-columns:24px minmax(0,1fr) auto}.sr .sb{grid-column:2/4;grid-row:2}
 .sides.s2,.sides.s4{grid-template-columns:minmax(0,1fr)}
  .wr,.cr{grid-template-columns:minmax(0,1fr) auto;padding:12px}.rk{display:none}
  .bl{grid-template-columns:minmax(0,1fr) auto}.bl .bn{grid-column:1/-1}.got{padding-left:0}

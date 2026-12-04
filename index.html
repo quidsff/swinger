@@ -159,10 +159,14 @@ table.all{width:100%;border-collapse:collapse;background:var(--panel);border-rad
 .hl>span{display:flex;flex-direction:column}.hl span span{color:var(--mut);font-size:14px}
 .hlt{font:800 15px/1.2 "Barlow Condensed",sans-serif;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
 .hl b{font-size:18px}
+.fl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:4px 0 8px calc(50px + var(--d,0) * 18px);font-size:14px;color:var(--mut)}
+.fl a{color:inherit;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.flp{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink)}
+.chn{margin:8px 0 0;font-size:13px;color:var(--mut)}
 @media(max-width:860px){.skyin,.heroin,.two{grid-template-columns:minmax(0,1fr)}.sides.s3{grid-template-columns:minmax(0,1fr)}
  .skyhead{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:4px 16px;align-items:start}.skyhead h2,.skyhead p{grid-column:1}.skyhead .bart{grid-column:2;grid-row:1/span 2}
  .herofig{max-width:320px}}
-@media(max-width:600px){.sr{grid-template-columns:24px minmax(0,1fr) auto}.sr .sb{grid-column:2/4;grid-row:2}
+@media(max-width:600px){.fl{padding-left:calc(8px + var(--d,0) * 12px)}.sr{grid-template-columns:24px minmax(0,1fr) auto}.sr .sb{grid-column:2/4;grid-row:2}
 .sides.s2,.sides.s4{grid-template-columns:minmax(0,1fr)}
  .wr,.cr{grid-template-columns:minmax(0,1fr) auto;padding:12px}.rk{display:none}
  .bl{grid-template-columns:minmax(0,1fr) auto}.bl .bn{grid-column:1/-1}.got{padding-left:0}
@@ -289,7 +293,7 @@ var STDCore = (function () {
     sides.forEach(function (side) {
       side.total = 0; side.bySeason = {}; side.byPos = {}; side.series = {};
       side.assets.forEach(function (a) {
-        a.points = 0; a.weeks = 0; a.starts = 0;
+        a.points = 0; a.weeks = 0; a.starts = 0; a.series = {}; a.chainPts = 0; a.flip = null;
         var pid = null, aStart = start;
         if (a.kind === 'player') {
           pid = a.pid;
@@ -307,7 +311,7 @@ var STDCore = (function () {
           a.pos = look.posOf(pid) || (a.resolved && a.resolved.pos) || 'OTHER';
           a.name = look.nameOf(pid) || (a.resolved && a.resolved.name) || ('Player ' + pid);
           var sc = scorePlayer(pid, side.rosterId, aStart, chain, opts);
-          a.points = sc.total; a.weeks = sc.weeks; a.starts = sc.starts;
+          a.points = sc.total; a.weeks = sc.weeks; a.starts = sc.starts; a.series = sc.series;
           side.total += sc.total;
           side.byPos[a.pos] = (side.byPos[a.pos] || 0) + sc.total;
           Object.keys(sc.series).forEach(function (k) {
@@ -322,24 +326,93 @@ var STDCore = (function () {
         }
       });
     });
+    sides.forEach(function (s) { s.ownTotal = s.total; s.chainPts = 0; });
+    var t = {
+      id: tx.transaction_id, leg: tx.leg, created: tx.status_updated || tx.created,
+      season: base.season, start: start, sides: sides, tx: tx,
+      timeline: timeline(start, chain, opts)
+    };
+    t.pending = sides.some(function (s) {
+      return s.assets.some(function (a) { return a.kind === 'pick' && !(a.resolved && a.resolved.pid); });
+    });
+    finalize(t);
+    sides.forEach(function (s) { s.ownDelta = s.delta; });
+    t.ownDelta = t.delta;
+    return t;
+  }
+
+  // Totals, swing, leader and each side's own delta, from the sides' current totals.
+  function finalize(t) {
+    var sides = t.sides;
     var totals = sides.map(function (s) { return s.total; });
     var max = totals.length ? Math.max.apply(null, totals) : 0;
     var min = totals.length ? Math.min.apply(null, totals) : 0;
-    var leader = totals.indexOf(max);
-    var pending = sides.some(function (s) {
-      return s.assets.some(function (a) { return a.kind === 'pick' && !(a.resolved && a.resolved.pid); });
-    });
+    t.leader = totals.indexOf(max);
+    t.delta = max - min;
+    t.combined = totals.reduce(function (a, b) { return a + b; }, 0);
     // Each side's delta: what it got minus the best of what the other sides got (2-team: simply A minus B).
     sides.forEach(function (s, i) {
       var others = totals.filter(function (_, j) { return j !== i; });
       s.delta = others.length ? s.total - Math.max.apply(null, others) : s.total;
     });
-    return {
-      id: tx.transaction_id, leg: tx.leg, created: tx.status_updated || tx.created,
-      season: base.season, start: start, sides: sides,
-      delta: max - min, leader: leader, combined: totals.reduce(function (a, b) { return a + b; }, 0),
-      pending: pending, timeline: timeline(start, chain, opts)
-    };
+  }
+
+  // What a roster sent away in a trade: player ids and picks.
+  function sentBy(tx, rid) {
+    var players = Object.keys(tx.drops || {}).filter(function (pid) { return tx.drops[pid] === rid && (tx.adds || {})[pid] != null; });
+    var picks = (tx.draft_picks || []).filter(function (p) { return p.previous_owner_id === rid && p.owner_id !== rid; });
+    return { players: players, picks: picks, count: players.length + picks.length };
+  }
+  function samePick(p, a) { return String(p.season) === a.season && p.round === a.round && p.roster_id === a.origRoster; }
+
+  // Trade chains. When a team trades away something it got in a trade (a flip), the earlier trade is also
+  // credited with what came back, from the flip onward. If the flipped piece went out with other players or
+  // picks, the return is split evenly among everything that team sent. The chain follows further flips, and
+  // stops when a player is cut or no later trade in the season moves it. trades must be in time order.
+  function applyChains(trades) {
+    for (var i = trades.length - 1; i >= 0; i--) {
+      var t = trades[i];
+      t.sides.forEach(function (side) {
+        side.assets.forEach(function (a) {
+          a.byPosAll = {};
+          if (a.points) a.byPosAll[a.pos] = a.points;
+          a.seriesAll = Object.assign({}, a.series);
+          var j = findFlip(trades, i, side.rosterId, a);
+          if (j < 0) return;
+          var t2 = trades[j], s2 = t2.sides.filter(function (x) { return x.rosterId === side.rosterId; })[0];
+          if (!s2) return;
+          var sent = sentBy(t2.tx, side.rosterId), share = sent.count ? 1 / sent.count : 1;
+          a.flip = { trade: t2, share: share, sentCount: sent.count, got: s2.assets, points: share * s2.total };
+          a.chainPts = a.flip.points;
+          Object.keys(s2.byPos).forEach(function (p) { a.byPosAll[p] = (a.byPosAll[p] || 0) + share * s2.byPos[p]; });
+          Object.keys(s2.series).forEach(function (k) { a.seriesAll[k] = (a.seriesAll[k] || 0) + share * s2.series[k]; });
+        });
+        side.chainPts = 0; side.byPos = {}; side.series = {}; side.bySeason = {};
+        side.assets.forEach(function (a) {
+          side.chainPts += a.chainPts;
+          Object.keys(a.byPosAll).forEach(function (p) { side.byPos[p] = (side.byPos[p] || 0) + a.byPosAll[p]; });
+          Object.keys(a.seriesAll).forEach(function (k) {
+            side.series[k] = (side.series[k] || 0) + a.seriesAll[k];
+            var season = k.split('-')[0];
+            side.bySeason[season] = (side.bySeason[season] || 0) + a.seriesAll[k];
+          });
+        });
+        side.total = side.ownTotal + side.chainPts;
+      });
+      t.chained = t.sides.some(function (s) { return s.chainPts !== 0 || s.assets.some(function (a) { return a.flip; }); });
+      finalize(t);
+    }
+    return trades;
+  }
+
+  // The first later trade in which this roster sent the asset away.
+  function findFlip(trades, i, rid, a) {
+    for (var j = i + 1; j < trades.length; j++) {
+      var tx = trades[j].tx;
+      if (a.kind === 'pick' && (tx.draft_picks || []).some(function (p) { return p.previous_owner_id === rid && p.owner_id !== rid && samePick(p, a); })) return j;
+      if (a.scoredPid && (tx.drops || {})[a.scoredPid] === rid && (tx.adds || {})[a.scoredPid] != null && (tx.adds || {})[a.scoredPid] !== rid) return j;
+    }
+    return -1;
   }
 
   function rank(trades) {
@@ -357,10 +430,12 @@ var STDCore = (function () {
     trades.forEach(function (t) {
       t.sides.forEach(function (s) {
         var r = by[s.rosterId] || (by[s.rosterId] = { rosterId: s.rosterId, trades: 0, won: 0, lost: 0, even: 0, net: 0, best: null, worst: null });
-        r.trades++; r.net += s.delta;
-        if (s.delta > 0.05) r.won++; else if (s.delta < -0.05) r.lost++; else r.even++;
-        if (!r.best || s.delta > r.best.delta) r.best = { delta: s.delta, trade: t };
-        if (!r.worst || s.delta < r.worst.delta) r.worst = { delta: s.delta, trade: t };
+        // Chained points are left out here: they are already counted in the later trade that produced them.
+        var d = s.ownDelta != null ? s.ownDelta : s.delta;
+        r.trades++; r.net += d;
+        if (d > 0.05) r.won++; else if (d < -0.05) r.lost++; else r.even++;
+        if (!r.best || d > r.best.delta) r.best = { delta: d, trade: t };
+        if (!r.worst || d < r.worst.delta) r.worst = { delta: d, trade: t };
       });
     });
     return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.net - a.net; });
@@ -379,7 +454,7 @@ var STDCore = (function () {
 
   return {
     tradeSides: tradeSides, resolvePick: resolvePick, scorePlayer: scorePlayer,
-    computeTrade: computeTrade, rank: rank, swingers: swingers, indexWeek: indexWeek, r1: r1, wkKey: wkKey
+    computeTrade: computeTrade, applyChains: applyChains, sentBy: sentBy, rank: rank, swingers: swingers, indexWeek: indexWeek, r1: r1, wkKey: wkKey
   };
 })();
 if (typeof module !== 'undefined') module.exports = STDCore;
@@ -563,6 +638,7 @@ async function loadLeague(leagueId, progress) {
 function compute() {
   const d = S.data;
   S.trades = d.trades.map(t => C.computeTrade(t, d.chain, look, S.opts));
+  if (S.opts.chains !== false) C.applyChains(S.trades);
   S.ranked = C.rank(S.trades);
   S.swing = C.swingers(S.trades);
 }
@@ -679,11 +755,13 @@ function optsBar() {
     <div class="seg" role="group" aria-label="Which points count">
       <button data-o="bench" class="${!S.opts.startersOnly ? 'act' : ''}">Every week on the roster</button>
       <button data-o="start" class="${S.opts.startersOnly ? 'act' : ''}">Only weeks they started</button></div>
-    <label class="chk"><input type="checkbox" id="po" ${S.opts.playoffs ? 'checked' : ''}> Include playoff weeks</label></div>`;
+    <label class="chk"><input type="checkbox" id="po" ${S.opts.playoffs ? 'checked' : ''}> Include playoff weeks</label>
+    <label class="chk"><input type="checkbox" id="ch" ${S.opts.chains !== false ? 'checked' : ''}> Follow flipped players</label></div>`;
 }
 function wireOpts() {
   app.querySelectorAll('.seg button').forEach(b => b.onclick = () => { S.opts.startersOnly = b.dataset.o === 'start'; store.set('swinger_opts', S.opts); compute(); route(); });
   const po = $('#po'); if (po) po.onchange = () => { S.opts.playoffs = po.checked; store.set('swinger_opts', S.opts); compute(); route(); };
+  const ch = $('#ch'); if (ch) ch.onchange = () => { S.opts.chains = ch.checked; store.set('swinger_opts', S.opts); compute(); route(); };
 }
 
 function sideNames(t) { return t.sides.map(s => esc(team(s.rosterId).name)).join(' <span class="vs">and</span> '); }
@@ -695,7 +773,7 @@ function widestRow(t, i, scale) {
       <span class="bn">${avatar(s.rosterId)}<span class="tn">${esc(team(s.rosterId).name)}</span><span class="got">got ${esc(shortAssets(s))}</span></span>
       <span class="bt"><span class="bf ${j === 0 ? 'win' : 'lose'}" style="width:${Math.max(0.5, s.total / scale * 100).toFixed(2)}%"></span></span>
       <span class="bv">${fmt(s.total)}</span></span>`; }).join('')}
-    <span class="when">${esc(whenText(t))}${t.pending ? ' · includes picks for drafts not held yet' : ''}</span></span>
+    <span class="when">${esc(whenText(t))}${t.chained ? ' · includes flipped players' : ''}${t.pending ? ' · includes picks for drafts not held yet' : ''}</span></span>
     <span class="dl"><b>${fmt(t.delta)}</b><span>point swing</span></span></a>`;
 }
 
@@ -737,7 +815,7 @@ function swingersSection() {
   const highs = (top.net > 0.05 ? pick(top, 'up', 'Doing the swinging', `${signed(top.net)} points net across ${plural(top.trades, 'trade')}`) : '') +
     (bot.net < -0.05 ? pick(bot, 'down', 'Getting swung', `${signed(bot.net)} points net across ${plural(bot.trades, 'trade')}`) : '');
   return `<section class="band"><div class="wrap skyin">
-    <div class="skyhead"><h2>Biggest swingers</h2><p>Every team that traded this season, ranked by how many points its trades won or lost it in total. A team's net is what it got minus what it gave up, added across all its trades.</p>
+    <div class="skyhead"><h2>Biggest swingers</h2><p>Every team that traded this season, ranked by how many points its trades won or lost it in total. A team's net is what it got minus what it gave up, added across all its trades. Points from flipped players are left out here, because the later trade already counts them.</p>
       <div class="hls">${highs}</div></div>
     <div class="slist">${L.map((r, i) => swingRow(r, i, scale)).join('')}</div>
   </div></section>`;
@@ -789,10 +867,34 @@ function explainer() {
   <p>For each trade, Swinger takes every player a team received and adds up the points that player scored while staying on that team's roster, starting the week of the trade. The points come straight from your league's weekly results, so your scoring settings, including any IDP or bonus rules, are already built in.</p>
   <p>The swing is the gap between the two sides' totals. A positive number means that side got more points out of the deal than the team on the other end. In a trade with three or more teams, each team is compared with the best of the others.</p>
   <p>Points keep counting after the season ends: if your league renewed into later seasons, those seasons are included through the most recent week played. Once a player is dropped or traded away, that player's points stop counting for that team.</p>
-  <p>Biggest swingers adds up each team's swing across every trade it made this season. A team that won one trade by 40 and lost another by 15 sits at +25. The team at the top did the swinging; the team at the bottom got swung.</p>
+  <p>When a team trades away a player it got in a trade, the first trade also counts what that player was flipped for. Say you trade for a running back, never use him, and later trade him for a receiver. The first trade then counts the receiver's points for you from the second trade onward, because the receiver is what the running back turned into. If the flipped player went out with other players or picks, the return is split evenly among everything you sent. The trail keeps going if the receiver gets flipped too, and it stops when a player is cut or the season's trades run out. Turn off "Follow flipped players" to count only the players each trade moved.</p>
+  <p>Biggest swingers adds up each team's swing across every trade it made this season. A team that won one trade by 40 and lost another by 15 sits at +25. Points from flipped players are left out of this ranking, because the later trade already counts them. The team at the top did the swinging; the team at the bottom got swung.</p>
   <p>A traded draft pick counts as the player that was drafted with it. Swinger reads the league's draft results, finds the player taken with that pick, and counts that player's points while the player stays with the team that received the pick, starting in week 1 of the draft's season. A pick in a draft that hasn't happened yet counts as zero until the draft is held, and those trades are marked. FAAB money counts as zero.</p>
   <p>By default bench weeks count too, since a player on your bench still had value to you. Switch to "Only weeks they started" to count just the points that showed up in your lineup. Playoff weeks are left out unless you turn them on, because teams knocked out of the playoffs stop playing.</p></details>`;
 }
+
+/* ---------- trade chains ---------- */
+const andList = xs => xs.length > 1 ? xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1] : (xs[0] || '');
+const gotNames = got => andList(got.map(g => g.kind === 'player' ? g.name : g.kind === 'faab' ? '$' + g.amount + ' FAAB' : (g.resolved && g.resolved.pid ? g.name + ' (pick)' : g.season + ' round ' + g.round + ' pick'))) || 'nothing';
+const whenShort = t => 'week ' + Math.max(1, t.leg || 1) + (t.created ? ' on ' + dateOf(t) : ', ' + t.season);
+const gcd = (x, y) => y ? gcd(y, x % y) : x;
+const fracText = (k, n) => { const g = gcd(k, n), a = k / g, b = n / g; return a === 1 && b === 2 ? 'half' : a + '/' + b; };
+// One trail line for pieces that left together in the same later trade, then the lines for what came back.
+function trailLine(pieces, f, rid, share, depth) {
+  const k = pieces.length, sh = share * k * f.share;
+  const own = f.got.reduce((n, g) => n + g.points, 0);
+  const who = depth === 0 ? 'Flipped' : `${esc(gotNames(pieces))} ${k > 1 ? 'were' : 'was'} flipped`;
+  const split = f.sentCount > k ? ` <span class="via">${k > 1 ? 'They' : 'It'} went out with ${plural(f.sentCount - k, 'other piece')}, so ${k > 1 ? 'they carry' : 'it carries'} ${fracText(k, f.sentCount)} of the return.</span>` : '';
+  return `<div class="fl" style="--d:${depth}"><span class="flt">↳ ${who} to ${esc(others(f.trade, rid))} in ${esc(whenShort(f.trade))} for ${esc(gotNames(f.got))}.${split} <a href="${tradeHref(f.trade)}">See that trade</a></span><span class="flp">+${fmt(sh * own)}</span></div>` +
+    trailBelow(f.got, rid, sh, depth + 1);
+}
+function trailBelow(got, rid, share, depth) {
+  if (depth > 5) return '';
+  const groups = new Map();
+  got.filter(g => g.flip).forEach(g => { const id = g.flip.trade.id; if (!groups.has(id)) groups.set(id, []); groups.get(id).push(g); });
+  return [...groups.values()].map(ps => trailLine(ps, ps[0].flip, rid, share, depth)).join('');
+}
+const trail = (a, rid) => a.flip ? trailLine([a], a.flip, rid, 1, 0) : '';
 
 /* ---------- trade detail ---------- */
 const SIDE_COL = ['var(--a)', 'var(--b)', 'var(--c)', 'var(--d)'];
@@ -821,13 +923,14 @@ function renderTrade(id) {
   <section class="band lhead"><div class="wrap">
     <p class="kicker"><a href="#/u/${encodeURIComponent(S.route.user)}/${S.route.year}/${S.route.league}">← ${esc(S.data.league.name)}</a></p>
     <h1>${esc(head)}</h1>
-    <p class="lede">Trade made in ${esc(whenText(t))}. Points counted ${S.opts.startersOnly ? 'only in weeks the player started' : 'in every week the player stayed on the roster'}, through ${t.timeline.length ? esc(t.timeline[t.timeline.length - 1].season + ' week ' + t.timeline[t.timeline.length - 1].week) : 'today'}.${t.pending ? ' ' + esc(pendingText(t)) : ''}</p>
+    <p class="lede">Trade made in ${esc(whenText(t))}. Points counted ${S.opts.startersOnly ? 'only in weeks the player started' : 'in every week the player stayed on the roster'}, through ${t.timeline.length ? esc(t.timeline[t.timeline.length - 1].season + ' week ' + t.timeline[t.timeline.length - 1].week) : 'today'}.${t.chained ? ' Some players in this trade were flipped in later trades, so this trade also counts what they were flipped for. The trail under each flipped player shows where those points came from.' : ''}${t.pending ? ' ' + esc(pendingText(t)) : ''}</p>
     ${optsBar()}
   </div></section>
   <section class="band"><div class="wrap">
     <div class="sides s${Math.min(t.sides.length, 4)}">${t.sides.map((s, k) => `<div class="side" style="--sc:${SIDE_COL[k % 4]}">
       <div class="sh">${avatar(s.rosterId)}<div><b>${esc(team(s.rosterId).name)}</b><span>${t.delta < 0.05 ? 'Even' : k === t.leader ? 'Ahead by ' + fmt(t.delta) : 'Behind by ' + fmt(Math.abs(s.delta))}</span></div><span class="tot">${fmt(s.total)}</span></div>
-      <div class="assets">${s.assets.map(a => `<div class="as">${headshot(a.scoredPid, a.pos)}<span class="an">${assetLabel(a)}<span class="ap">${esc(a.pos || '')}${a.scoredPid && look.teamOf(a.scoredPid) && a.pos !== 'DEF' ? ' · ' + esc(look.teamOf(a.scoredPid)) : ''}${a.weeks ? ' · ' + plural(a.weeks, 'week') + ' counted' : a.scoredPid ? ' · no weeks on this roster' : ''}</span></span><span class="apts">${fmt(a.points)}</span></div>`).join('')}</div>
+      <div class="assets">${s.assets.map(a => `<div class="as">${headshot(a.scoredPid, a.pos)}<span class="an">${assetLabel(a)}<span class="ap">${esc(a.pos || '')}${a.scoredPid && look.teamOf(a.scoredPid) && a.pos !== 'DEF' ? ' · ' + esc(look.teamOf(a.scoredPid)) : ''}${a.weeks ? ' · ' + plural(a.weeks, 'week') + ' counted' : a.scoredPid ? ' · no weeks on this roster' : ''}</span></span><span class="apts">${fmt(a.points)}</span></div>${trail(a, s.rosterId)}`).join('')}</div>
+      ${s.chainPts > 0.05 ? `<p class="chn">${fmt(s.ownTotal)} from the players received, plus ${fmt(s.chainPts)} from what flipped players turned into.</p>` : ''}
     </div>`).join('')}</div>
   </div></section>
   <section class="band alt"><div class="wrap">
