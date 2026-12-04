@@ -153,6 +153,16 @@ table.all{width:100%;border-collapse:collapse;background:var(--panel);border-rad
 .fl a{color:inherit;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
 .flp{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink)}
 .chn{margin:8px 0 0;font-size:13px;color:var(--mut)}
+.psearch{margin-top:16px;max-width:560px}.psearch label{display:block;font-weight:600;margin-bottom:6px}
+.psearch .row{display:flex;gap:10px;flex-wrap:wrap}
+.psearch input{flex:1 1 200px;font:16px Barlow,sans-serif;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);min-height:44px}
+.hint{color:var(--mut);font-size:14px;margin:6px 0 0}
+.picks{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:8px 0}
+.pk{display:flex;gap:10px;align-items:center;padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px;text-decoration:none;color:var(--ink)}
+.pk>span{display:flex;flex-direction:column}.pk>span span{color:var(--mut);font-size:14px}
+.phead{display:flex;gap:10px;align-items:center;color:var(--mut);margin:-4px 0 10px}
+.plist{display:flex;flex-direction:column;gap:18px}.pt .ptl{margin:0 0 8px;max-width:80ch}
+.note{color:var(--mut);font-size:14px}
 @media(max-width:860px){.skyin,.heroin,.two{grid-template-columns:minmax(0,1fr)}.sides.s3{grid-template-columns:minmax(0,1fr)}
  .skyhead{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:4px 16px;align-items:start}.skyhead h2,.skyhead p{grid-column:1}.skyhead .bart{grid-column:2;grid-row:1/span 2}
  .herofig{max-width:320px}}

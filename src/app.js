@@ -93,6 +93,88 @@ async function leaguesFor(year) {
   return S.leaguesByYear[year];
 }
 
+async function fetchTrades(leagueId) {
+  const rounds = Array.from({ length: 18 }, (_, i) => i + 1);
+  const txWeeks = await pool(rounds, 6, r => getJSON('/league/' + leagueId + '/transactions/' + r).catch(() => []));
+  const seen = new Set(), trades = [];
+  txWeeks.forEach(list => (list || []).forEach(t => {
+    if (t.type === 'trade' && t.status === 'complete' && !seen.has(t.transaction_id)) { seen.add(t.transaction_id); trades.push(t); }
+  }));
+  return trades.sort((a, b) => (a.status_updated || a.created) - (b.status_updated || b.created));
+}
+async function loadDrafts(e) {
+  if (e.draftsLoaded) return;
+  const drafts = (await getJSON('/league/' + e.leagueId + '/drafts').catch(() => [])) || [];
+  e.drafts = await pool(drafts, 3, async d => ({
+    draft: (await getJSON('/draft/' + d.draft_id).catch(() => null)) || d,
+    picks: (await getJSON('/draft/' + d.draft_id + '/picks').catch(() => [])) || []
+  }));
+  e.draftsLoaded = true;
+}
+const chainEntry = L => ({
+  season: String(L.season), leagueId: L.league_id, name: L.name,
+  playoffStart: (L.settings && +L.settings.playoff_week_start) || 0, matchups: {}, weekList: [], drafts: []
+});
+
+/* Earlier seasons of the league, loaded only when someone looks up a player. */
+async function loadHistory(progress) {
+  const d = S.data;
+  if (d.hist) return d.hist;
+  progress('seasons', 'Earlier seasons of this league');
+  const back = [];
+  let cur = d.league;
+  while (cur.previous_league_id && cur.previous_league_id !== '0' && back.length < 20) {
+    const L = await getJSON('/league/' + cur.previous_league_id).catch(() => null);
+    if (!L || !L.league_id) break;
+    back.unshift(L); cur = L;
+  }
+  progress('seasons', back.length ? `${plural(back.length, 'earlier season')} found (${back[0].season} to ${back[back.length - 1].season})` : 'No earlier seasons found');
+  let done = 0;
+  progress('trades', 'Trades in earlier seasons');
+  const tradesBy = await pool(back, 2, async L => {
+    const t = await fetchTrades(L.league_id);
+    done++; progress('trades', `Trades in earlier seasons (${done} of ${back.length} seasons)`);
+    return t;
+  });
+  const entries = back.map(chainEntry);
+  // Weekly points are needed from the first earlier season that had a trade.
+  const first = tradesBy.findIndex(ts => ts.length);
+  const jobs = [];
+  if (first >= 0) entries.forEach((e, i) => { if (i >= first) for (let w = 1; w <= 18; w++) jobs.push({ i, w }); });
+  done = 0;
+  progress('weeks', `Weekly points (0 of ${jobs.length} weeks)`);
+  const weekData = await pool(jobs, 6, async j => {
+    const r = await getJSON('/league/' + entries[j.i].leagueId + '/matchups/' + j.w).catch(() => []);
+    done++; progress('weeks', `Weekly points (${done} of ${jobs.length} weeks)`);
+    return r;
+  });
+  jobs.forEach((j, k) => {
+    const x = C.indexWeek(weekData[k]);
+    if (x.any) { entries[j.i].matchups[j.w] = x.map; entries[j.i].weekList.push(j.w); }
+  });
+  entries.forEach(e => e.weekList.sort((a, b) => a - b));
+  const full = entries.concat(d.chain);
+  const pickSeasons = new Set();
+  tradesBy.flat().concat(d.trades).forEach(t => (t.draft_picks || []).forEach(p => pickSeasons.add(String(p.season))));
+  progress('drafts', 'Drafts used by traded picks');
+  await pool(full.filter(e => pickSeasons.has(e.season)), 3, loadDrafts);
+  progress('done', 'Done');
+  d.hist = { leagues: back, entries, full, tradesBy };
+  computeHist();
+  return d.hist;
+}
+function computeHist() {
+  const h = S.data && S.data.hist;
+  if (!h) return;
+  h.trades = [];
+  h.leagues.forEach((L, i) => {
+    const ts = h.tradesBy[i].map(t => C.computeTrade(t, h.full.slice(i), look, S.opts));
+    if (S.opts.chains !== false) C.applyChains(ts);
+    h.trades.push(...ts);
+  });
+}
+const allTrades = () => ((S.data.hist && S.data.hist.trades) || []).concat(S.trades);
+
 /* Load everything one league needs: trades, rosters, later seasons, weekly points, drafts. */
 async function loadLeague(leagueId, progress) {
   const st = await nflState();
@@ -101,13 +183,7 @@ async function loadLeague(leagueId, progress) {
     getJSON('/league/' + leagueId), getJSON('/league/' + leagueId + '/users'), getJSON('/league/' + leagueId + '/rosters')]);
   if (!league) throw new Error('That league could not be found.');
   progress('trades', 'Trades, week by week');
-  const rounds = Array.from({ length: 18 }, (_, i) => i + 1);
-  const txWeeks = await pool(rounds, 6, r => getJSON('/league/' + leagueId + '/transactions/' + r).catch(() => []));
-  const seen = new Set(), trades = [];
-  txWeeks.forEach(list => (list || []).forEach(t => {
-    if (t.type === 'trade' && t.status === 'complete' && !seen.has(t.transaction_id)) { seen.add(t.transaction_id); trades.push(t); }
-  }));
-  trades.sort((a, b) => (a.status_updated || a.created) - (b.status_updated || b.created));
+  const trades = await fetchTrades(leagueId);
 
   // Follow the league forward through renewals, so a trade is scored up to the present.
   progress('chain', 'Later seasons of this league');
@@ -136,10 +212,7 @@ async function loadLeague(leagueId, progress) {
     done++; progress('weeks', 'Weekly points (' + done + ' of ' + jobs.length + ' weeks)');
     return r;
   });
-  const chain = chainLeagues.map(L => ({
-    season: String(L.season), leagueId: L.league_id, name: L.name,
-    playoffStart: (L.settings && +L.settings.playoff_week_start) || 0, matchups: {}, weekList: [], drafts: []
-  }));
+  const chain = chainLeagues.map(chainEntry);
   jobs.forEach((j, k) => {
     const x = C.indexWeek(weekData[k]);
     if (x.any) { chain[j.ci].matchups[j.w] = x.map; chain[j.ci].weekList.push(j.w); }
@@ -149,13 +222,7 @@ async function loadLeague(leagueId, progress) {
   const pickSeasons = new Set();
   trades.forEach(t => (t.draft_picks || []).forEach(p => pickSeasons.add(String(p.season))));
   progress('drafts', pickSeasons.size ? 'Drafts used by traded picks' : 'No traded picks to look up');
-  await pool(chain.filter(e => pickSeasons.has(e.season)), 3, async e => {
-    const drafts = (await getJSON('/league/' + e.leagueId + '/drafts').catch(() => [])) || [];
-    e.drafts = await pool(drafts, 3, async d => ({
-      draft: (await getJSON('/draft/' + d.draft_id).catch(() => null)) || d,
-      picks: (await getJSON('/draft/' + d.draft_id + '/picks').catch(() => [])) || []
-    }));
-  });
+  await pool(chain.filter(e => pickSeasons.has(e.season)), 3, loadDrafts);
 
   progress('players', 'Player names and positions');
   await loadPlayers(b => progress('players', 'Player names and positions (' + (b / 1048576).toFixed(1) + ' MB)'));
@@ -165,7 +232,7 @@ async function loadLeague(leagueId, progress) {
   (rosters || []).forEach(r => {
     const u = (users || []).find(x => x.user_id === r.owner_id) || {};
     teams[r.roster_id] = {
-      name: (u.metadata && u.metadata.team_name) || u.display_name || ('Team ' + r.roster_id),
+      name: String((u.metadata && u.metadata.team_name) || u.display_name || ('Team ' + r.roster_id)).trim(),
       owner: u.display_name || '', avatar: u.avatar || null
     };
   });
@@ -176,6 +243,7 @@ function compute() {
   const d = S.data;
   S.trades = d.trades.map(t => C.computeTrade(t, d.chain, look, S.opts));
   if (S.opts.chains !== false) C.applyChains(S.trades);
+  computeHist();
   S.ranked = C.rank(S.trades);
   S.swing = C.swingers(S.trades);
 }
@@ -208,6 +276,8 @@ function pendingText(t) {
   return `This trade includes picks in the ${list} draft${ys.length > 1 ? 's' : ''}, which ${ys.length > 1 ? "haven't" : "hasn't"} happened yet. Those picks count as zero for now. Once the draft is held, Swinger looks up the draft results and counts the player taken with each pick, so this result will change.`;
 }
 const shortAssets = side => side.assets.map(a => a.kind === 'player' ? a.name : a.kind === 'faab' ? '$' + a.amount + ' FAAB' : (a.resolved && a.resolved.pid ? a.name + ' (pick)' : a.season + ' R' + a.round + ' pick')).join(', ') || 'Nothing';
+const leagueHref = () => `#/u/${encodeURIComponent(S.route.user)}/${S.route.year}/${S.route.league}`;
+const playerHref = q => leagueHref() + '/p/' + encodeURIComponent(q);
 const tradeHref = t => `#/u/${encodeURIComponent(S.route.user)}/${S.route.year}/${S.route.league}/t/${encodeURIComponent(t.id)}`;
 
 /* ---------- screens ---------- */
@@ -301,6 +371,16 @@ function wireOpts() {
   const ch = $('#ch'); if (ch) ch.onchange = () => { S.opts.chains = ch.checked; store.set('swinger_opts', S.opts); compute(); route(); };
 }
 
+function playerSearch(value) {
+  return `<form class="psearch" id="psearch" role="search"><label for="pq">Look up a player's trades</label>
+    <div class="row"><input id="pq" placeholder="e.g. Puka Nacua" value="${esc(value || '')}" autocomplete="off" spellcheck="false"><button class="btn">Search</button></div>
+    <p class="hint">Finds every trade of that player in this league, back to its first season, scored through today.</p></form>`;
+}
+function wireSearch() {
+  const f = $('#psearch'); if (!f) return;
+  f.addEventListener('submit', e => { e.preventDefault(); const v = $('#pq').value.trim(); if (v) location.hash = playerHref(v); });
+}
+
 function sideNames(t) { return t.sides.map(s => esc(team(s.rosterId).name)).join(' <span class="vs">and</span> '); }
 
 function widestRow(t, i, scale) {
@@ -364,7 +444,8 @@ function renderDashboard() {
   const thru = last.weekList.length ? `${last.season} week ${last.weekList[last.weekList.length - 1]}` : last.season;
   const crumbs = `<a href="#/u/${encodeURIComponent(S.route.user)}/${S.route.year}">${esc(S.route.user)}'s leagues</a>`;
   if (!T.length) {
-    return shell(`<section class="band"><div class="wrap narrow"><h1>${esc(L.name)}</h1><p class="lede">No completed trades in the ${esc(L.season)} season of this league. Try another season.</p></div></section>`, crumbs);
+    shell(`<section class="band"><div class="wrap narrow"><h1>${esc(L.name)}</h1><p class="lede">No completed trades in the ${esc(L.season)} season of this league. Try another season, or look up a player's trades from earlier seasons.</p>${playerSearch()}</div></section>`, crumbs);
+    return wireSearch();
   }
   const wScale = Math.max(1, ...S.ranked.widest.flatMap(t => t.sides.map(s => s.total)));
   const cScale = Math.max(1, ...S.ranked.closest.flatMap(t => t.sides.map(s => s.total)));
@@ -374,7 +455,7 @@ function renderDashboard() {
   <section class="band lhead"><div class="wrap lheadin">
     <div><h1>${esc(L.name)} · ${esc(L.season)} trades</h1>
     <p class="lede">${plural(T.length, 'trade')}, scored with this league's settings from the week of each trade through ${esc(thru)}. The biggest swing went to ${esc(team(bigWin.rosterId).name)}, by ${fmt(biggest.delta)} points.</p></div>
-    ${optsBar()}</div></section>
+    ${optsBar()}${playerSearch()}</div></section>
   <section class="band sky"><div class="wrap skyin">
     <div class="skyhead"><h2>Widest swings</h2><p>The five trades where one side came out furthest ahead.</p>
       <figure class="bart"><img src="${GIF}" alt="Bart Simpson swinging hand over hand along a clothesline"><figcaption><a href="${GIF_PAGE}" rel="noopener">via GIPHY</a></figcaption></figure></div>
@@ -392,7 +473,7 @@ function renderDashboard() {
     </tbody></table></div>
     ${explainer()}
   </div></section>`, crumbs);
-  wireOpts();
+  wireOpts(); wireSearch();
   app.querySelectorAll('tr[data-h]').forEach(tr => {
     tr.onclick = () => { location.hash = tr.dataset.h; };
     tr.onkeydown = e => { if (e.key === 'Enter') location.hash = tr.dataset.h; };
@@ -404,7 +485,7 @@ function explainer() {
   <p>For each trade, Swinger takes every player a team received and adds up the points that player scored while staying on that team's roster, starting the week of the trade. The points come straight from your league's weekly results, so your scoring settings, including any IDP or bonus rules, are already built in.</p>
   <p>The swing is the gap between the two sides' totals. A positive number means that side got more points out of the deal than the team on the other end. In a trade with three or more teams, each team is compared with the best of the others.</p>
   <p>Points keep counting after the season ends: if your league renewed into later seasons, those seasons are included through the most recent week played. Once a player is dropped or traded away, that player's points stop counting for that team.</p>
-  <p>When a team trades away a player it got in a trade, the first trade also counts what that player was flipped for. Say you trade for a running back, never use him, and later trade him for a receiver. The first trade then counts the receiver's points for you from the second trade onward, because the receiver is what the running back turned into. If the flipped player went out with other players or picks, the return is split evenly among everything you sent. The trail keeps going if the receiver gets flipped too, and it stops when a player is cut or the season's trades run out. Turn off "Follow flipped players" to count only the players each trade moved.</p>
+  <p>When a team trades away a player it got in a trade, the first trade also counts what that player was flipped for. Say you trade for a running back, never start that player, and later flip the running back for a receiver. The first trade then counts the receiver's points for you from the second trade onward, because the receiver is what the running back turned into. If the flipped player went out with other players or picks, the return is split evenly among everything you sent. The trail keeps going if the receiver gets flipped too, and it stops when a player is cut or the season's trades run out. Turn off "Follow flipped players" to count only the players each trade moved.</p>
   <p>Biggest swingers adds up each team's swing across every trade it made this season. A team that won one trade by 40 and lost another by 15 sits at +25. Points from flipped players are left out of this ranking, because the later trade already counts them. The team at the top did the swinging; the team at the bottom got swung.</p>
   <p>A traded draft pick counts as the player that was drafted with it. Swinger reads the league's draft results, finds the player taken with that pick, and counts that player's points while the player stays with the team that received the pick, starting in week 1 of the draft's season. A pick in a draft that hasn't happened yet counts as zero until the draft is held, and those trades are marked. FAAB money counts as zero.</p>
   <p>By default bench weeks count too, since a player on your bench still had value to you. Switch to "Only weeks they started" to count just the points that showed up in your lineup. Playoff weeks are left out unless you turn them on, because teams knocked out of the playoffs stop playing.</p></details>`;
@@ -436,7 +517,7 @@ const trail = (a, rid) => a.flip ? trailLine([a], a.flip, rid, 1, 0) : '';
 /* ---------- trade detail ---------- */
 const SIDE_COL = ['var(--a)', 'var(--b)', 'var(--c)', 'var(--d)'];
 function renderTrade(id) {
-  const t = S.trades.find(x => String(x.id) === String(id));
+  const t = allTrades().find(x => String(x.id) === String(id));
   const back = `<a href="#/u/${encodeURIComponent(S.route.user)}/${S.route.year}/${S.route.league}">All trades</a>`;
   if (!t) return shell(`<section class="band"><div class="wrap narrow"><h2>Trade not found</h2><p><a href="#/u/${encodeURIComponent(S.route.user)}/${S.route.year}/${S.route.league}">Back to the league</a></p></div></section>`, back);
   const lead = t.sides[t.leader];
@@ -516,15 +597,114 @@ function drawCumulative(box, t) {
   const ro = new ResizeObserver(draw); ro.observe(box);
 }
 
+/* ---------- player lookup ---------- */
+const norm = x => String(x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\b(jr|sr|ii|iii|iv|v)\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+// Every player a trade touched: moved directly, or drafted with a traded pick.
+function tradedPlayers() {
+  const m = new Map();
+  allTrades().forEach(t => t.sides.forEach(s => s.assets.forEach(a => {
+    if (a.scoredPid && (a.kind === 'player' || a.kind === 'pick')) {
+      if (!m.has(a.scoredPid)) m.set(a.scoredPid, []);
+      m.get(a.scoredPid).push({ t, s, a });
+    }
+  })));
+  return m;
+}
+function findPlayers(q, traded) {
+  if (PLAYERS && PLAYERS[q]) return [q];
+  const n = norm(q); if (!n) return [];
+  const words = n.split(' ');
+  const pool = PLAYERS ? Object.keys(PLAYERS) : [];
+  const score = pid => {
+    const name = norm(PLAYERS[pid][0]); if (!name) return 0;
+    if (name === n) return 3;
+    const nw = name.split(' ');
+    if (words.every(w => nw.some(x => x.startsWith(w)))) return 2;
+    return 0;
+  };
+  const hits = pool.map(pid => ({ pid, sc: score(pid), tr: traded.has(pid) ? 1 : 0 })).filter(x => x.sc > 0);
+  // Prefer players this league actually traded, then the closest name.
+  hits.sort((a, b) => b.tr - a.tr || b.sc - a.sc);
+  const traded1 = hits.filter(h => h.tr);
+  if (traded1.length) {
+    const best = traded1.filter(h => h.sc === traded1[0].sc);
+    return best.map(h => h.pid);
+  }
+  const exact = hits.filter(h => h.sc === 3);
+  return (exact.length ? exact : hits).slice(0, 8).map(h => h.pid);
+}
+
+async function renderPlayer(q) {
+  const order = ['seasons', 'trades', 'weeks', 'drafts'];
+  const labels = {};
+  if (!S.data.hist) {
+    renderLoading('Looking back through earlier seasons…');
+    try {
+      await loadHistory((k, text) => {
+        if (k !== 'done') labels[k] = text;
+        const ix = order.indexOf(k), el = $('#steps'); if (!el) return;
+        el.innerHTML = order.filter(x => labels[x]).map(x => `<li class="${order.indexOf(x) < ix || k === 'done' ? 'ok' : 'on'}">${esc(labels[x])}</li>`).join('');
+      });
+    } catch (e) {
+      shell(`<section class="band"><div class="wrap narrow"><h2>Something went wrong</h2><p class="err">${esc(e.message || e)}</p><p><button class="btn" id="retry">Try again</button></p></div></section>`);
+      $('#retry').onclick = () => route();
+      return;
+    }
+  }
+  const h = S.data.hist, L = S.data.league;
+  const first = h.leagues.length ? h.leagues[0].season : L.season;
+  const span = first === L.season ? L.season : `${first} to ${L.season}`;
+  const back = `<a href="${leagueHref()}">All trades</a>`;
+  const traded = tradedPlayers();
+  const pids = findPlayers(q, traded);
+  const head = (title, body) => shell(`<section class="band lhead"><div class="wrap">
+    <p class="kicker"><a href="${leagueHref()}">← ${esc(L.name)}</a></p><h1>${title}</h1>${body}${playerSearch(q)}</div></section>`, back);
+
+  if (!pids.length) { head(`No player called "${esc(q)}"`, `<p class="lede">Check the spelling, or try the last name only.</p>`); return wireSearch(); }
+  if (pids.length > 1) {
+    head(`Which ${esc(q)}?`, `<div class="picks">${pids.map(pid => `<a class="pk" href="${playerHref(pid)}">${headshot(pid, look.posOf(pid))}<span><b>${esc(look.nameOf(pid))}</b><span>${esc([look.posOf(pid), look.teamOf(pid)].filter(Boolean).join(' · '))}${traded.has(pid) ? ' · ' + plural(new Set(traded.get(pid).map(x => x.t.id)).size, 'trade') : ' · no trades here'}</span></span></a>`).join('')}</div>`);
+    return wireSearch();
+  }
+  const pid = pids[0], name = look.nameOf(pid) || q;
+  const rows = (traded.get(pid) || []).slice().sort((x, y) => (x.t.created || 0) - (y.t.created || 0));
+  const intro = `<div class="phead">${headshot(pid, look.posOf(pid))}<span>${esc([look.posOf(pid), look.teamOf(pid)].filter(Boolean).join(' · '))}</span></div>`;
+  if (!rows.length) {
+    head(`${esc(name)} hasn't been traded in this league`, `${intro}<p class="lede">No trades involving ${esc(name)} in ${esc(L.name)} from ${esc(span)}.</p>`);
+    return wireSearch();
+  }
+  const total = rows.reduce((n, r) => n + r.a.points, 0);
+  const won = rows.filter(r => r.t.delta > 0.05 && r.t.sides[r.t.leader] === r.s).length;
+  const lost = rows.filter(r => r.t.delta > 0.05 && r.t.sides[r.t.leader] !== r.s).length;
+  const last = S.data.chain[S.data.chain.length - 1];
+  const thru = last.weekList.length ? `${last.season} week ${last.weekList[last.weekList.length - 1]}` : last.season;
+  const scale = Math.max(1, ...rows.flatMap(r => r.t.sides.map(s => s.total)));
+  const card = (r, i) => {
+    const t = r.t, s = r.s, ahead = t.delta > 0.05 && t.sides[t.leader] === s, even = t.delta <= 0.05;
+    const how = r.a.kind === 'pick' ? ` with the ${esc(r.a.season)} round ${esc(r.a.round)} pick` : '';
+    const verdict = even ? 'The trade is even so far.' : ahead ? `${esc(team(s.rosterId).name)} won the trade by ${fmt(t.delta)}.` : `${esc(team(s.rosterId).name)} lost the trade by ${fmt(Math.abs(s.delta))}.`;
+    return `<div class="pt"><p class="ptl"><b>${esc(whenText(t))}</b> · ${esc(team(s.rosterId).name)} got ${esc(name)}${how} from ${esc(others(t, s.rosterId))}. ${r.a.weeks ? `${esc(name)} scored <b>${fmt(r.a.points)}</b> for them over ${plural(r.a.weeks, 'week')}.` : `${esc(name)} left before playing a counted week for them.`} ${verdict}</p>${widestRow(t, i, scale)}</div>`;
+  };
+  head(`${esc(name)}'s trades`, `${intro}<p class="lede">${plural(rows.length, 'trade')} in ${esc(L.name)} from ${esc(span)}, each scored from the week of the trade through ${esc(thru)}. The teams that traded for ${esc(name)} won ${won} and lost ${lost}${rows.length - won - lost ? `, with ${rows.length - won - lost} even` : ''}, and ${esc(name)} scored ${fmt(total)} points for them in all.</p>${optsBar()}`);
+  const foot = app.querySelector('footer');
+  foot.insertAdjacentHTML('beforebegin', `<section class="band sky"><div class="wrap"><div class="wlist plist">${rows.map(card).join('')}</div></div></section>
+  <section class="band alt"><div class="wrap">${explainer()}<p class="note">Seasons are linked through the league's renewals. Team names are this season's, so a team that changed hands shows its current name.</p></div></section>`);
+  wireOpts(); wireSearch();
+}
+
 /* ---------- router ---------- */
 async function route() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   if (parts[0] !== 'u' || !parts[1]) { S.route = null; return renderLogin(); }
-  S.route = { user: parts[1], year: parts[2], league: parts[3], trade: parts[4] === 't' ? parts[5] : null };
+  S.route = { user: parts[1], year: parts[2], league: parts[3], trade: parts[4] === 't' ? parts[5] : null, player: parts[4] === 'p' ? parts[5] : null };
   if (!S.route.league) return renderPicker(S.route.user, S.route.year);
   const ok = await ensureLeague(S.route);
   if (!ok) return;
-  if (S.route.trade) renderTrade(S.route.trade); else renderDashboard();
+  if (S.route.trade && !S.trades.some(t => String(t.id) === S.route.trade) && !S.data.hist) {
+    renderLoading('Looking back through earlier seasons…');
+    await loadHistory(() => {}).catch(() => null);
+  }
+  if (S.route.player) await renderPlayer(S.route.player);
+  else if (S.route.trade) renderTrade(S.route.trade); else renderDashboard();
   if (S.lastHash !== location.hash) window.scrollTo(0, 0);
   S.lastHash = location.hash;
 }
